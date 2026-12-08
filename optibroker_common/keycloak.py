@@ -3,6 +3,8 @@ import logging
 import requests
 from flask import abort
 
+from optibroker_common.timeouts import http_timeout
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,7 +31,7 @@ def get_keycloak_admin_token(server_url, client_id, admin_username, admin_passwo
     }
 
     try:
-        response = requests.post(token_url, data=payload)
+        response = requests.post(token_url, data=payload, timeout=http_timeout())
         response.raise_for_status()
     except requests.exceptions.HTTPError as http_err:
         abort(503, description=f"Failed to retrieve Keycloak admin token: {http_err}")
@@ -58,8 +60,11 @@ def get_keycloak_realms(server_url, client_id, admin_username, admin_password):
         'Authorization': f"Bearer {token}"
     }
     realms_url = f"{server_url}/admin/realms"
-    response = requests.get(realms_url, headers=headers)
-    response.raise_for_status()
+    try:
+        response = requests.get(realms_url, headers=headers, timeout=http_timeout())
+        response.raise_for_status()
+    except requests.exceptions.RequestException as req_err:
+        abort(503, description=f"Failed to retrieve Keycloak realms: {req_err}")
 
     return [realm['realm'] for realm in response.json() if realm['realm'] != 'master']
 
@@ -106,7 +111,7 @@ def create_keycloak_user(server_url, client_id, admin_username, admin_password,
     user_url = f"{server_url}/admin/realms/{realm}/users"
 
     try:
-        response = requests.post(user_url, json=user_payload, headers=headers)
+        response = requests.post(user_url, json=user_payload, headers=headers, timeout=http_timeout())
         response.raise_for_status()
         user_id = response.headers.get("Location").split("/")[-1]
         return user_id

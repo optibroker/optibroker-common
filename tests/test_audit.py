@@ -63,14 +63,13 @@ class TestAuditLogger:
         message = mock_sender.send_message.call_args[0][0]
         assert message["metadata"]["user_agent"] == ua
 
-    def test_log_catches_exceptions(self, app):
+    def test_a_best_effort_caller_is_not_failed_by_the_audit(self, app):
         mock_sender = MagicMock()
         mock_sender.send_message.side_effect = Exception("SQS down")
         audit = AuditLogger(sender=mock_sender)
 
         with app.test_request_context("/api/test", method="GET"):
-            # Should not raise
-            audit.log("obj-1", "test", "read", "test_read", "test-api")
+            assert audit.log("obj-1", "test", "read", "test_read", "test-api", best_effort=True) is None
 
     def test_dependency_injection(self):
         mock_sender = MagicMock()
@@ -78,14 +77,13 @@ class TestAuditLogger:
         assert audit.sender is mock_sender
 
     def test_log_records_impersonation_actor(self, app):
+        from flask import g
         mock_sender = MagicMock()
         audit = AuditLogger(sender=mock_sender)
 
-        token = jwt.encode({"sub": "sarah", "act": {"sub": "steve"}}, "secret", algorithm="HS256")
-        with app.test_request_context(
-            "/api/clients", method="POST", json={},
-            headers={"Authorization": f"Bearer {token}"},
-        ):
+        with app.test_request_context("/api/clients", method="POST", json={}):
+            g.optibroker_current_user = {"user_id": "sarah", "realm": "fsw",
+                                         "is_impersonating": True, "real_actor_id": "steve"}
             audit.log("client-1", "client", "update", "client_updated", "client-api")
 
         message = mock_sender.send_message.call_args[0][0]
@@ -94,11 +92,26 @@ class TestAuditLogger:
         assert message["impersonated_user_id"] == "sarah"
 
     def test_log_normal_request_actor_is_subject(self, app):
+        from flask import g
         mock_sender = MagicMock()
         audit = AuditLogger(sender=mock_sender)
 
-        token = jwt.encode({"sub": "sarah"}, "secret", algorithm="HS256")
-        with app.test_request_context(
+        with app.test_request_context("/api/clients", method="POST", json={}):
+            g.optibroker_current_user = {"user_id": "sarah", "realm": "fsw",
+                                         "is_impersonating": False, "real_actor_id": "sarah"}
+            audit.log("client-1", "client", "update", "client_updated", "client-api")
+
+        message = mock_sender.send_message.call_args[0][0]
+        assert message["is_impersonating"] is False
+        assert message["real_actor_id"] == "sarah"
+
+    def test_an_unverified_token_names_nobody(self, app):
+        # A hand-made, unsigned-by-us token used to put its "act" into the trail.
+        mock_sender = MagicMock()
+        audit = AuditLogger(sender=mock_sender)
+
+        token = jwt.encode({"sub": "sarah", "act": {"sub": "steve"}}, "x" * 32, algorithm="HS256")
+        with patch("optibroker_common.validation._auth_config", {}), app.test_request_context(
             "/api/clients", method="POST", json={},
             headers={"Authorization": f"Bearer {token}"},
         ):
@@ -106,7 +119,7 @@ class TestAuditLogger:
 
         message = mock_sender.send_message.call_args[0][0]
         assert message["is_impersonating"] is False
-        assert message["real_actor_id"] == "sarah"
+        assert message["real_actor_id"] is None
 
 
 class TestAuditActor:

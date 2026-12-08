@@ -150,7 +150,8 @@ class TestVerifyJwtOrSecretKey:
         mock_header.return_value = {"kid": "key1"}
         mock_decode.side_effect = [
             {"iss": "http://keycloak/realms/test", "sub": "user1"},  # unverified
-            {"iss": "http://keycloak/realms/test", "sub": "user1", "realm_access": {"roles": ["admin"]}},  # verified
+            {"iss": "http://keycloak/realms/test", "sub": "user1", "azp": "optibroker-client",
+             "realm_access": {"roles": ["admin"]}},  # verified
         ]
         mock_pubkey.return_value = "public_key"
 
@@ -266,21 +267,71 @@ class TestGetCurrentUserPermissionsImpersonation:
 
 
 class TestGetImpersonationContext:
-    def test_impersonated_token(self, app):
-        token = jwt.encode({"sub": "sarah", "act": {"sub": "steve"}}, "secret", algorithm="HS256")
-        with app.test_request_context(headers={"Authorization": f"Bearer {token}"}):
-            ctx = get_impersonation_context()
-            assert ctx["is_impersonating"] is True
-            assert ctx["real_actor_id"] == "steve"
-            assert ctx["impersonated_user_id"] == "sarah"
+    """Audit enrichment reads only a verified identity (1.6.0). It used to
+    decode the bearer token without checking its signature, so anyone could
+    name any real actor in the audit trail of an unguarded route."""
 
-    def test_normal_token(self, app):
-        token = jwt.encode({"sub": "sarah"}, "secret", algorithm="HS256")
-        with app.test_request_context(headers={"Authorization": f"Bearer {token}"}):
+    def test_an_unverified_token_is_not_believed(self, app):
+        token = jwt.encode({"sub": "sarah", "act": {"sub": "steve"}}, "x" * 32, algorithm="HS256")
+        with patch("optibroker_common.validation._auth_config", {}), \
+                app.test_request_context(headers={"Authorization": f"Bearer {token}"}):
             ctx = get_impersonation_context()
-            assert ctx["is_impersonating"] is False
-            assert ctx["real_actor_id"] == "sarah"
-            assert ctx["impersonated_user_id"] == "sarah"
+        assert ctx == {"is_impersonating": False, "real_actor_id": None, "impersonated_user_id": None}
+
+    def test_an_unverified_assertion_is_not_believed(self, app):
+        forged = jwt.encode({"actor_id": "mallory", "subject_id": "sarah"}, "x" * 32, algorithm="HS256")
+        with patch("optibroker_common.validation._auth_config", {}), \
+                app.test_request_context(headers={IMPERSONATION_HEADER: forged}):
+            ctx = get_impersonation_context()
+        assert ctx["real_actor_id"] is None
+        assert ctx["is_impersonating"] is False
+
+    def test_the_decorator_verified_identity_is_used(self, app):
+        from flask import g
+        with app.test_request_context():
+            g.optibroker_current_user = {"user_id": "sarah", "is_impersonating": True, "real_actor_id": "steve"}
+            ctx = get_impersonation_context()
+        assert ctx == {"is_impersonating": True, "real_actor_id": "steve", "impersonated_user_id": "sarah"}
+
+    def test_a_normal_verified_user_is_their_own_actor(self, app):
+        from flask import g
+        with app.test_request_context():
+            g.optibroker_current_user = {"user_id": "sarah", "is_impersonating": False, "real_actor_id": "sarah"}
+            ctx = get_impersonation_context()
+        assert ctx["is_impersonating"] is False
+        assert ctx["real_actor_id"] == "sarah"
+        assert ctx["impersonated_user_id"] == "sarah"
+
+    def test_a_service_key_has_no_actor(self, app):
+        from flask import g
+        with app.test_request_context():
+            g.optibroker_current_user = {"user": "sqs_feeder", "auth_method": "secret_key"}
+            ctx = get_impersonation_context()
+        assert ctx["real_actor_id"] is None
+
+    def test_off_a_guarded_route_the_token_is_verified_here(self, app):
+        verified = {"user_id": "sarah", "is_impersonating": True, "real_actor_id": "steve"}
+        config = {"algorithm": "RS256", "keycloak_server_url": "http://keycloak"}
+        with patch("optibroker_common.validation._auth_config", config), \
+                patch("optibroker_common.authentication.get_current_user_permissions",
+                      return_value=verified) as verify, \
+                app.test_request_context(headers={"Authorization": "Bearer tok"}):
+            ctx = get_impersonation_context()
+        verify.assert_called_once_with("RS256", "http://keycloak", None, None)
+        assert ctx["real_actor_id"] == "steve"
+
+    def test_a_token_that_fails_verification_gives_nothing(self, app):
+        from werkzeug.exceptions import Unauthorized
+        config = {"algorithm": "RS256", "keycloak_server_url": "http://keycloak"}
+        with patch("optibroker_common.validation._auth_config", config), \
+                patch("optibroker_common.authentication.get_current_user_permissions",
+                      side_effect=Unauthorized()), \
+                app.test_request_context(headers={"Authorization": "Bearer tok"}):
+            ctx = get_impersonation_context()
+        assert ctx["real_actor_id"] is None
+
+    def test_outside_a_request(self):
+        assert get_impersonation_context()["real_actor_id"] is None
 
     def test_no_bearer_token(self, app):
         with app.test_request_context():
