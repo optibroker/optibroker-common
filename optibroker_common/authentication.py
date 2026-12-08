@@ -7,8 +7,11 @@ import time
 
 import jwt
 import requests
-from flask import request, abort
+from flask import abort, g, has_request_context, request
 from jwt.exceptions import InvalidSignatureError, ExpiredSignatureError
+from werkzeug.exceptions import HTTPException
+
+from optibroker_common.timeouts import http_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,135 @@ def _get_impersonation_public_key():
     if _impersonation_public_key:
         return _impersonation_public_key
     return _normalise_pem(os.environ.get("IMPERSONATION_PUBLIC_KEY"))
+
+
+# ── Who a token was issued for ─────────────────────────────────────────────
+#
+# A signature only proves that our Keycloak minted a token. It does not say
+# which application the token was minted for: every client in a realm gets
+# tokens signed with the same key. Until 1.6.0 audience was not checked at all,
+# so a token obtained through any client in a tenant realm -- admin-cli (direct
+# grants are on by default), account-console, a client someone adds for an
+# integration -- was accepted by every service as if the user had signed in to
+# Optibroker.
+#
+# What real tokens carry (local Keycloak 22, realm fsw, December 2026):
+#   browser / CLI / Playwright user token via optibroker-client:
+#       azp = "optibroker-client", aud = "account"
+#   There are no client-credentials (service account) clients in any realm:
+#   services call each other with a SecretKey or by forwarding the user's own
+#   token, which keeps its azp. Token exchange is not enabled.
+#
+# "aud" alone is useless here: Keycloak puts "account" in it for any client
+# whose user has the default account roles. So the rule is: a token is accepted
+# when its azp, or one of its aud values, is in the allow-list -- and "account"
+# is deliberately not in the default list.
+#
+# Keycloak also signs ID tokens with the realm key. An ID token is not a bearer
+# credential, so a token whose "typ" says anything other than Bearer is refused
+# under the same rule.
+
+TOKEN_ALLOWED_AUDIENCES_ENV = "TOKEN_ALLOWED_AUDIENCES"
+TOKEN_AUDIENCE_CHECK_DISABLED_ENV = "TOKEN_AUDIENCE_CHECK_DISABLED"
+DEFAULT_ALLOWED_AUDIENCES = ("optibroker-client",)
+
+_TRUE = ("1", "true", "yes", "on")
+_audience_policy_logged = False
+
+
+def allowed_audiences():
+    """The client ids a token may have been issued to, from
+    TOKEN_ALLOWED_AUDIENCES (comma-separated) or DEFAULT_ALLOWED_AUDIENCES.
+
+    Setting the variable replaces the default; it does not add to it."""
+    raw = os.environ.get(TOKEN_ALLOWED_AUDIENCES_ENV, "")
+    configured = frozenset(a.strip() for a in raw.split(",") if a.strip())
+    return configured or frozenset(DEFAULT_ALLOWED_AUDIENCES)
+
+
+def audience_check_disabled():
+    """The emergency escape hatch: TOKEN_AUDIENCE_CHECK_DISABLED=true."""
+    return os.environ.get(TOKEN_AUDIENCE_CHECK_DISABLED_ENV, "").strip().lower() in _TRUE
+
+
+def log_token_audience_policy(force=False):
+    """Say, once per process, what tokens this service accepts. Called by
+    validation.configure() at startup, and on the first token checked by a
+    service that never calls it. Disabled enforcement is logged at CRITICAL so
+    it cannot be missed in any log view."""
+    global _audience_policy_logged
+    if _audience_policy_logged and not force:
+        return
+    _audience_policy_logged = True
+    if audience_check_disabled():
+        logger.critical(
+            "TOKEN AUDIENCE CHECK IS DISABLED (%s is set). This service accepts a token minted "
+            "for ANY client of a trusted realm. This is an emergency setting only; unset it as "
+            "soon as possible. Tokens that would have been refused are still logged.",
+            TOKEN_AUDIENCE_CHECK_DISABLED_ENV,
+        )
+    else:
+        logger.info("Accepting tokens issued to (azp/aud): %s", ", ".join(sorted(allowed_audiences())))
+
+
+def _audiences_of(payload):
+    aud = payload.get("aud")
+    if isinstance(aud, str):
+        return [aud]
+    if isinstance(aud, (list, tuple)):
+        return [a for a in aud if isinstance(a, str)]
+    return []
+
+
+def check_token_audience(payload):
+    """Refuse (401) a verified token not issued for Optibroker.
+
+    Call this only on a payload whose signature has already been verified --
+    it decides nothing about authenticity, only about who the token was for.
+    """
+    log_token_audience_policy()
+    allowed = allowed_audiences()
+    azp = payload.get("azp")
+    audiences = _audiences_of(payload)
+    typ = payload.get("typ")
+
+    problem = None
+    if typ is not None and typ != "Bearer":
+        problem = f"token type {typ!r} is not an access token"
+    elif azp not in allowed and not any(a in allowed for a in audiences):
+        problem = "token was not issued for this application"
+    if problem is None:
+        return
+
+    if audience_check_disabled():
+        logger.warning("Audience check disabled: accepting token that would be refused (%s; azp=%r aud=%r)",
+                       problem, azp, audiences)
+        return
+    logger.warning("Rejected token: %s (azp=%r aud=%r)", problem, azp, audiences)
+    abort(401, description="Token was not issued for this application.")
+
+
+# The impersonation assertion (X-Impersonation-Context) is signed with a key
+# that signs nothing else, so its signature already says what it is for. It is
+# still given an audience check, so that the day staff-api starts stamping
+# assertions with an "aud", nothing else signed with that key can stand in for
+# one:
+#   * an assertion that carries an "aud" must name IMPERSONATION_AUDIENCE;
+#   * one that carries none is accepted, as today's are, unless
+#     IMPERSONATION_REQUIRE_AUDIENCE=true -- turn that on once every minter
+#     sets it.
+IMPERSONATION_AUDIENCE = "optibroker-impersonation"
+IMPERSONATION_REQUIRE_AUDIENCE_ENV = "IMPERSONATION_REQUIRE_AUDIENCE"
+
+
+def _check_impersonation_audience(claims):
+    audiences = _audiences_of(claims)
+    if not audiences and claims.get("aud") is None:
+        if os.environ.get(IMPERSONATION_REQUIRE_AUDIENCE_ENV, "").strip().lower() in _TRUE:
+            abort(401, description="Invalid impersonation context: no audience.")
+        return
+    if IMPERSONATION_AUDIENCE not in audiences:
+        abort(401, description="Invalid impersonation context: wrong audience.")
 
 
 def get_bearer_token():
@@ -136,14 +268,31 @@ def realm_from_trusted_issuer(issuer_url, keycloak_server_url):
 #   so a rotation done that way sees no refusals at all.
 # - Offboarding: a deleted tenant's still-unexpired tokens keep verifying for up
 #   to REALMS_TTL (60s) after the realm is removed (QA measured 61s).
+#
+# When Keycloak cannot be reached (1.6.0). Every call to it has a timeout (see
+# optibroker_common.timeouts), and a failed refresh no longer fails the request
+# outright: a key or realm list that is past its TTL but younger than
+# MAX_STALE (default 1h) keeps being used, with a warning, and the refresh is
+# retried at most once per REFRESH_MIN_INTERVAL -- so a slow Keycloak costs one
+# request a timeout every 10s, not every request a timeout. Beyond MAX_STALE,
+# or with nothing cached, the request fails with 503 as before. A key Keycloak
+# no longer lists is never resurrected: the fallback applies only to failures
+# to reach Keycloak, not to answers from it.
 
 JWKS_TTL = int(os.environ.get("KEYCLOAK_JWKS_CACHE_TTL", "300"))
 REALMS_TTL = int(os.environ.get("KEYCLOAK_REALMS_CACHE_TTL", "60"))
 REFRESH_MIN_INTERVAL = int(os.environ.get("KEYCLOAK_CACHE_MIN_REFRESH", "10"))
+MAX_STALE = int(os.environ.get("KEYCLOAK_CACHE_MAX_STALE", "3600"))
 
 _cache_lock = threading.Lock()
-_jwks_cache = {}    # (server, realm) -> {"keys": {kid: jwk_dict}, "fetched": t}
-_realms_cache = {}  # get_realms_func -> {"realms": set, "fetched": t}
+# "fetched" is when the content was last obtained; "attempted" when a refresh
+# was last started, successful or not, which is what rate-limits refetching.
+_jwks_cache = {}    # (server, realm) -> {"keys": {kid: jwk_dict}, "fetched": t, "attempted": t}
+_realms_cache = {}  # get_realms_func -> {"realms": set, "fetched": t, "attempted": t}
+
+
+class KeyFetchError(Exception):
+    """Keycloak could not be reached, or did not answer with a usable JWKS."""
 
 
 def clear_caches():
@@ -157,18 +306,29 @@ def _fetch_jwks(server, realm):
     """The realm's signing keys, straight from our own Keycloak, as {kid: jwk}."""
     openid_config_url = f"{server}/realms/{realm}/.well-known/openid-configuration"
     try:
-        openid_config = requests.get(openid_config_url).json()
-        jwks_uri = openid_config['jwks_uri']
-        # Our own Keycloak answered, so its jwks_uri is trustworthy -- but a
-        # misconfigured or compromised realm should not be able to send us
-        # somewhere else for the key either.
-        if not jwks_uri.startswith(f"{server}/"):
-            logger.warning("Keycloak returned a JWKS URI outside %s: %s", server, jwks_uri)
-            abort(401, description="Untrusted token issuer.")
-        jwks = requests.get(jwks_uri).json()
-    except requests.RequestException as req_err:
-        abort(503, description=f"Failed to retrieve OpenID configuration: {req_err}")
-    return {key['kid']: key for key in jwks['keys']}
+        response = requests.get(openid_config_url, timeout=http_timeout())
+        response.raise_for_status()
+        jwks_uri = response.json()['jwks_uri']
+    except (requests.RequestException, ValueError, KeyError, TypeError) as err:
+        raise KeyFetchError(f"Failed to retrieve OpenID configuration: {err}") from err
+
+    # Our own Keycloak answered, so its jwks_uri is trustworthy -- but a
+    # misconfigured or compromised realm should not be able to send us
+    # somewhere else for the key either.
+    if not isinstance(jwks_uri, str) or not jwks_uri.startswith(f"{server}/"):
+        logger.warning("Keycloak returned a JWKS URI outside %s: %s", server, jwks_uri)
+        abort(401, description="Untrusted token issuer.")
+
+    try:
+        response = requests.get(jwks_uri, timeout=http_timeout())
+        response.raise_for_status()
+        return {key['kid']: key for key in response.json()['keys']}
+    except (requests.RequestException, ValueError, KeyError, TypeError) as err:
+        raise KeyFetchError(f"Failed to retrieve signing keys: {err}") from err
+
+
+def _rsa_key(jwk):
+    return jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
 
 
 def get_public_key(issuer_url, kid, keycloak_server_url):
@@ -184,20 +344,38 @@ def get_public_key(issuer_url, kid, keycloak_server_url):
 
     with _cache_lock:
         entry = _jwks_cache.get(cache_key)
-        fresh = entry is not None and now - entry["fetched"] < JWKS_TTL
-        if fresh and kid in entry["keys"]:
-            key = entry["keys"][kid]
-            return jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
-        # Stale, or a kid we have not seen. Refetch -- unless we did so moments
-        # ago, in which case the kid is simply unknown.
-        may_refetch = entry is None or now - entry["fetched"] >= REFRESH_MIN_INTERVAL
+        age = now - entry["fetched"] if entry is not None else None
+        if entry is not None and age < JWKS_TTL and kid in entry["keys"]:
+            return _rsa_key(entry["keys"][kid])
+        # Stale, or a kid we have not seen. Refetch -- unless we tried moments
+        # ago, in which case the kid is simply unknown (or Keycloak is down).
+        may_refetch = entry is None or now - entry["attempted"] >= REFRESH_MIN_INTERVAL
+        if may_refetch and entry is not None:
+            # Claimed under the lock, so concurrent requests on a stale entry
+            # do not all go to Keycloak at once.
+            entry["attempted"] = now
+        # What we can fall back on if Keycloak cannot be reached.
+        stale_key = entry["keys"].get(kid) if entry is not None and age < MAX_STALE else None
 
     if may_refetch:
-        keys = _fetch_jwks(server, realm)
+        try:
+            keys = _fetch_jwks(server, realm)
+        except KeyFetchError as err:
+            if stale_key is not None:
+                logger.warning("Keycloak unreachable for realm %s (%s); using its cached signing key "
+                               "fetched %.0fs ago", realm, err, age)
+                return _rsa_key(stale_key)
+            logger.error("Keycloak unreachable for realm %s and no usable cached key: %s", realm, err)
+            abort(503, description=str(err))
+        fetched = time.monotonic()
         with _cache_lock:
-            _jwks_cache[cache_key] = {"keys": keys, "fetched": time.monotonic()}
+            _jwks_cache[cache_key] = {"keys": keys, "fetched": fetched, "attempted": fetched}
         if kid in keys:
-            return jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(keys[kid]))
+            return _rsa_key(keys[kid])
+    elif stale_key is not None:
+        # A refresh was tried within the interval and has not replaced the
+        # entry -- it failed, or is in flight. Keep serving what we had.
+        return _rsa_key(stale_key)
 
     abort(400, description="Public key not found.")
 
@@ -208,26 +386,82 @@ def realm_is_valid(realm_name, get_realms_func):
     A realm missing from a fresh list triggers one rate-limited refresh, so a
     newly onboarded tenant is accepted at once. A realm gone from the refreshed
     list also has its signing keys evicted.
+
+    If the list cannot be refreshed, a cached list younger than MAX_STALE is
+    used instead; with nothing usable cached the failure propagates as before.
     """
     now = time.monotonic()
     with _cache_lock:
         entry = _realms_cache.get(get_realms_func)
-        if entry is not None and now - entry["fetched"] < REALMS_TTL and realm_name in entry["realms"]:
+        age = now - entry["fetched"] if entry is not None else None
+        if entry is not None and age < REALMS_TTL and realm_name in entry["realms"]:
             return True
-        may_refetch = entry is None or now - entry["fetched"] >= REFRESH_MIN_INTERVAL \
-            or now - entry["fetched"] >= REALMS_TTL
+        may_refetch = entry is None or now - entry["attempted"] >= min(REFRESH_MIN_INTERVAL, REALMS_TTL)
+        if may_refetch and entry is not None:
+            entry["attempted"] = now
         previous = entry["realms"] if entry else set()
+        usable_stale = entry is not None and age < MAX_STALE
 
     if not may_refetch:
-        return False
+        return usable_stale and realm_name in previous
 
-    realms = set(get_realms_func())
+    try:
+        realms = set(get_realms_func())
+    except Exception as err:  # noqa: BLE001 -- whatever the service's function raises
+        if not usable_stale:
+            raise
+        logger.warning("Could not refresh the realm list (%s); using the list fetched %.0fs ago", err, age)
+        return realm_name in previous
+    fetched = time.monotonic()
     with _cache_lock:
-        _realms_cache[get_realms_func] = {"realms": realms, "fetched": time.monotonic()}
+        _realms_cache[get_realms_func] = {"realms": realms, "fetched": fetched, "attempted": fetched}
         for gone in previous - realms:
             for cache_key in [k for k in _jwks_cache if k[1] == gone]:
                 del _jwks_cache[cache_key]
     return realm_name in realms
+
+
+def verify_bearer_token(token, algorithm, keycloak_server_url):
+    """The claims of a Keycloak access token, once it is proven to be ours and
+    for us; otherwise abort (401, or 503 if Keycloak cannot be reached).
+
+    The only claims read before the signature is checked are ``kid`` and
+    ``iss``, and only to choose which of OUR keys to check it with:
+    realm_from_trusted_issuer() refuses any issuer that is not our Keycloak. No
+    unverified claim is returned or used for any decision about the caller.
+
+    Then: signature (algorithm pinned by the caller), expiry (required),
+    issuer present, and check_token_audience(). Services that verify tokens
+    themselves should call this rather than jwt.decode, so they get the same
+    checks.
+    """
+    try:
+        unverified_header = jwt.get_unverified_header(token)
+        unverified_claims = jwt.decode(token, options={"verify_signature": False, "verify_aud": False})
+
+        kid = unverified_header['kid']
+        issuer = unverified_claims['iss']
+
+        public_key = get_public_key(issuer, kid, keycloak_server_url)
+
+        # PyJWT's own audience check is off because it can only demand one
+        # exact value in "aud"; Keycloak's "aud" is "account", and the client is
+        # in "azp". check_token_audience() below applies the real rule.
+        verified_payload = jwt.decode(
+            token, public_key, algorithms=[algorithm],
+            options={"verify_aud": False, "require": ["exp", "iss"]}
+        )
+    except InvalidSignatureError:
+        abort(401, description="Invalid token signature.")
+    except ExpiredSignatureError:
+        abort(401, description="Expired token signature.")
+    except (KeyError, TypeError):
+        abort(401, description="Token verification failed: malformed token.")
+    except jwt.PyJWTError as jwt_err:
+        abort(401, description=f"Token verification failed: {jwt_err}")
+
+    check_token_audience(verified_payload)
+    return verified_payload
 
 
 def verify_jwt_or_secret_key(algorithm, keycloak_server_url, secret_keys=None):
@@ -248,28 +482,7 @@ def verify_jwt_or_secret_key(algorithm, keycloak_server_url, secret_keys=None):
         abort(401, description="Authorization header is missing.")
 
     if auth_header.startswith("Bearer "):
-        token = auth_header.split(" ")[1]
-        try:
-            unverified_header = jwt.get_unverified_header(token)
-            unverified_claims = jwt.decode(token, options={"verify_signature": False, "verify_aud": False})
-
-            kid = unverified_header['kid']
-            issuer = unverified_claims['iss']
-
-            public_key = get_public_key(issuer, kid, keycloak_server_url)
-
-            verified_payload = jwt.decode(
-                token, public_key, algorithms=[algorithm],
-                options={"verify_aud": False}
-            )
-            return verified_payload
-
-        except InvalidSignatureError:
-            abort(401, description="Invalid token signature.")
-        except ExpiredSignatureError:
-            abort(401, description="Expired token signature.")
-        except jwt.PyJWTError as jwt_err:
-            abort(401, description=f"Token verification failed: {jwt_err}")
+        return verify_bearer_token(auth_header.split(" ")[1], algorithm, keycloak_server_url)
 
     elif auth_header.startswith("SecretKey "):
         secret_key = auth_header.split(" ")[1]
@@ -410,11 +623,16 @@ def apply_impersonation_context(current_user):
         abort(401, description="Impersonation is not configured on this service.")
 
     try:
-        claims = jwt.decode(assertion, public_key, algorithms=["RS256"])
+        # Expiry is required, not just checked when present: an assertion
+        # without "exp" would otherwise be valid forever.
+        claims = jwt.decode(assertion, public_key, algorithms=["RS256"],
+                            options={"verify_aud": False, "require": ["exp"]})
     except ExpiredSignatureError:
         abort(401, description="Impersonation context has expired.")
     except jwt.PyJWTError as err:
         abort(401, description=f"Invalid impersonation context: {err}")
+
+    _check_impersonation_audience(claims)
 
     actor_id = claims.get("actor_id")
     subject_id = claims.get("subject_id")
@@ -441,52 +659,60 @@ def apply_impersonation_context(current_user):
 
 
 def get_impersonation_context():
-    """Best-effort impersonation info for the current request, for audit use.
+    """Impersonation info for the current request, for audit use.
 
-    Reads the bearer token from the request and decodes it WITHOUT verifying the
-    signature -- the request has already been authenticated upstream; this is
-    enrichment only. Returns a dict with ``is_impersonating``, ``real_actor_id``
-    and ``impersonated_user_id``. When there is no impersonation (or no usable
-    token) ``is_impersonating`` is False and ``real_actor_id`` falls back to the
-    token subject.
+    Returns a dict with ``is_impersonating``, ``real_actor_id`` and
+    ``impersonated_user_id``, taken only from a VERIFIED identity:
+
+    * the ``current_user`` the ``get_current_user`` decorator already verified
+      for this request, when there is one;
+    * otherwise the request's bearer token and impersonation assertion,
+      verified here exactly as the decorator would, if this service has called
+      ``validation.configure()``.
+
+    Until 1.6.0 both were decoded without checking any signature, so on a route
+    not guarded by the decorator anyone could put any user id into the audit
+    trail as the real actor just by sending a hand-made token. Anything that
+    cannot be verified now yields the empty default rather than a guess.
     """
     default = {"is_impersonating": False, "real_actor_id": None, "impersonated_user_id": None}
-
-    # Application-level impersonation assertion is authoritative when present.
-    # Decoded WITHOUT verifying the signature -- this is audit enrichment only;
-    # the authoritative verification already happened in apply_impersonation_context.
-    assertion = request.headers.get(IMPERSONATION_HEADER)
-    if assertion:
-        try:
-            claims = jwt.decode(assertion, options={"verify_signature": False})
-            subject = claims.get("subject_id")
-            actor = claims.get("actor_id")
-            if subject and actor:
-                return {
-                    "is_impersonating": True,
-                    "real_actor_id": actor,
-                    "impersonated_user_id": subject,
-                }
-        except jwt.PyJWTError:
-            pass
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    if not has_request_context():
         return default
 
-    token = auth_header.split(" ")[1]
-    try:
-        claims = jwt.decode(token, options={"verify_signature": False, "verify_aud": False})
-    except jwt.PyJWTError:
+    current_user = getattr(g, "optibroker_current_user", None)
+    if not isinstance(current_user, dict):
+        current_user = _verify_request_for_enrichment()
+    if not isinstance(current_user, dict) or current_user.get("auth_method") == "secret_key":
         return default
 
-    subject = claims.get("sub")
-    actor_id, is_impersonating = extract_actor(claims)
+    subject = current_user.get("user_id")
+    is_impersonating = bool(current_user.get("is_impersonating"))
     return {
         "is_impersonating": is_impersonating,
-        "real_actor_id": actor_id or subject,
+        "real_actor_id": current_user.get("real_actor_id") or subject,
         "impersonated_user_id": subject,
     }
+
+
+def _verify_request_for_enrichment():
+    """This request's verified ``current_user``, or None if it has no
+    credentials, they do not verify, or this service never configured
+    validation. Never aborts."""
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None
+    # Imported here: validation imports this module.
+    from optibroker_common import validation
+    config = validation._auth_config
+    if not config:
+        return None
+    try:
+        return get_current_user_permissions(
+            config["algorithm"], config["keycloak_server_url"],
+            config.get("secret_keys"), config.get("get_realms_func"),
+        )
+    except HTTPException:
+        return None
 
 
 def has_permission(required_permissions, algorithm, keycloak_server_url,

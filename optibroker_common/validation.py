@@ -3,7 +3,11 @@ from functools import wraps
 
 from flask import g
 
-from optibroker_common.authentication import has_permission, set_impersonation_public_key
+from optibroker_common.authentication import (
+    has_permission,
+    log_token_audience_policy,
+    set_impersonation_public_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,10 @@ def configure(algorithm, keycloak_server_url, secret_keys=None, get_realms_func=
 
     if impersonation_public_key is not None:
         set_impersonation_public_key(impersonation_public_key)
+
+    # Startup is when an operator reads the logs; say which tokens are accepted,
+    # and above all whether the audience check has been switched off.
+    log_token_audience_policy(force=True)
 
 
 def get_current_user(required_permissions=None, allow_secret_key=False):

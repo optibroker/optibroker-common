@@ -15,6 +15,20 @@ class ApplicationError(Exception):
         self.code = code
 
 
+class AuditDeliveryError(ApplicationError):
+    """An audit record could not be delivered, after retrying.
+
+    Raised by AuditLogger.log() so the request that made the change fails
+    instead of carrying on with no record of it (FCA record-keeping). With
+    register_exception_handlers() installed it becomes a 503 with error_code
+    AUDIT_DELIVERY_FAILED; the undelivered record is in the service's ERROR log.
+    """
+
+    def __init__(self, message="The audit record for this action could not be stored.", event_id=None):
+        super().__init__(message, "AUDIT_DELIVERY_FAILED", http_code=503)
+        self.event_id = event_id
+
+
 def application_error(e):
     return Response(response=json.dumps({"error_message": e.message, "error_code": e.code}), status=e.http_code)
 

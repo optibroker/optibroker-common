@@ -5,6 +5,7 @@ The audit logger used to copy the Authorization header into every message as
 These tests run real requests through the real get_current_user decorator and
 scan every value in the message, however deeply nested.
 """
+import time
 from unittest.mock import MagicMock, patch
 
 import jwt
@@ -34,6 +35,8 @@ def bearer(rsa_key):
 
     def make(**claims):
         payload = {"sub": "sarah-id", "iss": f"{KEYCLOAK}/realms/fsw", "name": "Sarah Jones",
+                   "azp": "optibroker-client", "aud": "account", "typ": "Bearer",
+                   "exp": int(time.time()) + 300,
                    "realm_access": {"roles": ["VIEW_CLIENTS"]}, **claims}
         return jwt.encode(payload, key, algorithm="RS256", headers={"kid": "k1"})
 
@@ -137,8 +140,20 @@ def test_unguarded_route_sends_no_token_either(app, bearer):
     _assert_no_credential(message, token)
     assert message["auth_method"] is None
     assert message["user_id"] is None
-    # Impersonation context still falls back to reading the token's subject.
+    # Off a guarded route the token is verified before it names anyone.
     assert message["real_actor_id"] == "sarah-id"
+
+
+def test_unguarded_route_does_not_believe_a_forged_token(app, bearer):
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    forged = jwt.encode({"sub": "sarah-id", "act": {"sub": "mallory"}, "iss": f"{KEYCLOAK}/realms/fsw",
+                         "azp": "optibroker-client", "exp": int(time.time()) + 300},
+                        other_key, algorithm="RS256", headers={"kid": "k1"})
+    app.test_client().post("/open", json={}, headers={"Authorization": f"Bearer {forged}"})
+
+    message = _sent(app)
+    assert message["real_actor_id"] is None
+    assert message["is_impersonating"] is False
 
 
 def test_unguarded_route_sends_no_secret_key_either(app):
